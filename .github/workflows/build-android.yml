@@ -21,7 +21,6 @@ jobs:
           distribution: temurin
           java-version: '17'
 
-      # v4 avoids requesting Google's removed legacy "tools" package.
       - name: Set up Android SDK
         uses: android-actions/setup-android@v4
         with:
@@ -30,13 +29,14 @@ jobs:
       - name: Install Android SDK components
         run: |
           sdkmanager --sdk_root="$ANDROID_HOME" \
+            "platform-tools" \
             "platforms;android-34" \
             "build-tools;34.0.0" \
             "cmdline-tools;latest" \
             "ndk;23.2.8568313" \
             "cmake;3.10.2.4988404"
 
-      - name: Download Godot 4.3 and export templates
+      - name: Download Godot 4.3 and Android export templates
         run: |
           GODOT_VERSION=4.3
           TEMPLATE_DIR="$HOME/.local/share/godot/export_templates/${GODOT_VERSION}.stable"
@@ -48,7 +48,20 @@ jobs:
           unzip -q "Godot_v${GODOT_VERSION}-stable_export_templates.tpz" -d /tmp/godot-templates
           cp -r /tmp/godot-templates/templates/* "$TEMPLATE_DIR/"
 
-      - name: Find and extract project
+      - name: Create Android debug signing key
+        run: |
+          keytool -genkeypair -v \
+            -keystore "$RUNNER_TEMP/debug.keystore" \
+            -storetype JKS \
+            -storepass android \
+            -alias androiddebugkey \
+            -keypass android \
+            -keyalg RSA \
+            -keysize 2048 \
+            -validity 10000 \
+            -dname "CN=Android Debug,O=Android,C=US"
+
+      - name: Find and extract Godot project
         run: |
           if [ -f project.godot ]; then
             echo "PROJECT_DIR=." >> "$GITHUB_ENV"
@@ -57,17 +70,22 @@ jobs:
             unzip -oq TWIL_GitHub_Project.zip -d game
             echo "PROJECT_DIR=game" >> "$GITHUB_ENV"
           else
-            echo "ERROR: Put TWIL_GitHub_Project.zip in the repository root, or upload the project files directly."
+            echo "ERROR: TWIL_GitHub_Project.zip or project.godot was not found in repository root."
             exit 1
           fi
 
       - name: Import Godot project
-        run: godot --headless --editor --path "$PROJECT_DIR" --quit
+        run: godot --headless --editor --path "$PROJECT_DIR" --quit --verbose
 
       - name: Export Android APK
+        env:
+          GODOT_ANDROID_KEYSTORE_DEBUG_PATH: ${{ runner.temp }}/debug.keystore
+          GODOT_ANDROID_KEYSTORE_DEBUG_USER: androiddebugkey
+          GODOT_ANDROID_KEYSTORE_DEBUG_PASSWORD: android
         run: |
           mkdir -p "$PROJECT_DIR/build"
-          godot --headless --path "$PROJECT_DIR" --export-debug "Android" "$PROJECT_DIR/build/the_world_is_lying.apk"
+          godot --headless --verbose --path "$PROJECT_DIR" \
+            --export-debug "Android" "$PROJECT_DIR/build/the_world_is_lying.apk"
 
       - name: Upload APK artifact
         uses: actions/upload-artifact@v4
