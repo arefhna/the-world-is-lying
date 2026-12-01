@@ -9,8 +9,8 @@ permissions:
   contents: read
 
 jobs:
-  android:
-    runs-on: ubuntu-latest
+  build:
+    runs-on: ubuntu-22.04
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -23,12 +23,16 @@ jobs:
 
       - name: Set up Android SDK
         uses: android-actions/setup-android@v4
-        with:
-          packages: 'platform-tools'
 
-      - name: Install Android SDK components
+      - name: Install Android SDK packages
+        shell: bash
         run: |
-          sdkmanager --sdk_root="$ANDROID_HOME" \
+          set -euxo pipefail
+          SDK="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
+          echo "ANDROID_HOME=$SDK" >> "$GITHUB_ENV"
+          echo "ANDROID_SDK_ROOT=$SDK" >> "$GITHUB_ENV"
+          yes | sdkmanager --sdk_root="$SDK" --licenses
+          sdkmanager --sdk_root="$SDK" --install \
             "platform-tools" \
             "platforms;android-34" \
             "build-tools;34.0.0" \
@@ -36,21 +40,50 @@ jobs:
             "ndk;23.2.8568313" \
             "cmake;3.10.2.4988404"
 
-      - name: Download Godot 4.3 and Android export templates
+      - name: Download Godot 4.3 and export templates
+        shell: bash
         run: |
-          GODOT_VERSION=4.3
-          TEMPLATE_DIR="$HOME/.local/share/godot/export_templates/${GODOT_VERSION}.stable"
-          mkdir -p "$TEMPLATE_DIR"
-          wget -q "https://github.com/godotengine/godot/releases/download/${GODOT_VERSION}-stable/Godot_v${GODOT_VERSION}-stable_linux.x86_64.zip"
-          unzip -q "Godot_v${GODOT_VERSION}-stable_linux.x86_64.zip"
-          sudo install -m 0755 "Godot_v${GODOT_VERSION}-stable_linux.x86_64" /usr/local/bin/godot
-          wget -q "https://github.com/godotengine/godot/releases/download/${GODOT_VERSION}-stable/Godot_v${GODOT_VERSION}-stable_export_templates.tpz"
-          unzip -q "Godot_v${GODOT_VERSION}-stable_export_templates.tpz" -d /tmp/godot-templates
-          cp -r /tmp/godot-templates/templates/* "$TEMPLATE_DIR/"
+          set -euxo pipefail
+          mkdir -p "$HOME/.local/share/godot/export_templates/4.3.stable"
+          curl -L --fail --retry 3 \
+            https://github.com/godotengine/godot/releases/download/4.3-stable/Godot_v4.3-stable_linux.x86_64.zip \
+            -o godot.zip
+          unzip -oq godot.zip
+          chmod +x Godot_v4.3-stable_linux.x86_64
+          sudo install -m 0755 Godot_v4.3-stable_linux.x86_64 /usr/local/bin/godot
+          curl -L --fail --retry 3 \
+            https://github.com/godotengine/godot/releases/download/4.3-stable/Godot_v4.3-stable_export_templates.tpz \
+            -o templates.tpz
+          mkdir -p templates
+          unzip -oq templates.tpz -d templates
+          test -d templates/templates
+          cp -a templates/templates/. "$HOME/.local/share/godot/export_templates/4.3.stable/"
 
-      - name: Create Android debug signing key
+      - name: Locate project
+        id: project
+        shell: bash
         run: |
-          keytool -genkeypair -v \
+          set -euxo pipefail
+          if [ -f project.godot ]; then
+            DIR="$GITHUB_WORKSPACE"
+          elif [ -f TWIL_GitHub_Project.zip ]; then
+            mkdir -p "$GITHUB_WORKSPACE/game"
+            unzip -oq TWIL_GitHub_Project.zip -d "$GITHUB_WORKSPACE/game"
+            DIR="$GITHUB_WORKSPACE/game"
+          else
+            echo "Project not found. Upload TWIL_GitHub_Project.zip to repository root."
+            ls -la
+            exit 1
+          fi
+          test -f "$DIR/project.godot"
+          test -f "$DIR/export_presets.cfg"
+          echo "dir=$DIR" >> "$GITHUB_OUTPUT"
+
+      - name: Create Android debug keystore
+        shell: bash
+        run: |
+          set -euxo pipefail
+          keytool -genkeypair -noprompt -v \
             -keystore "$RUNNER_TEMP/debug.keystore" \
             -storetype JKS \
             -storepass android \
@@ -61,35 +94,48 @@ jobs:
             -validity 10000 \
             -dname "CN=Android Debug,O=Android,C=US"
 
-      - name: Find and extract Godot project
-        run: |
-          if [ -f project.godot ]; then
-            echo "PROJECT_DIR=." >> "$GITHUB_ENV"
-          elif [ -f TWIL_GitHub_Project.zip ]; then
-            mkdir -p game
-            unzip -oq TWIL_GitHub_Project.zip -d game
-            echo "PROJECT_DIR=game" >> "$GITHUB_ENV"
-          else
-            echo "ERROR: TWIL_GitHub_Project.zip or project.godot was not found in repository root."
-            exit 1
-          fi
-
-      - name: Import Godot project
-        run: godot --headless --editor --path "$PROJECT_DIR" --quit --verbose
-
-      - name: Export Android APK
+      - name: Validate Android toolchain and import project
+        shell: bash
         env:
           GODOT_ANDROID_KEYSTORE_DEBUG_PATH: ${{ runner.temp }}/debug.keystore
           GODOT_ANDROID_KEYSTORE_DEBUG_USER: androiddebugkey
           GODOT_ANDROID_KEYSTORE_DEBUG_PASSWORD: android
         run: |
+          set -euxo pipefail
+          export ANDROID_HOME="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
+          export ANDROID_SDK_ROOT="$ANDROID_HOME"
+          export JAVA_HOME="${JAVA_HOME:?JAVA_HOME is not set}"
+          test -x "$ANDROID_HOME/platform-tools/adb"
+          test -d "$ANDROID_HOME/platforms/android-34"
+          test -d "$ANDROID_HOME/build-tools/34.0.0"
+          test -d "$ANDROID_HOME/ndk/23.2.8568313"
+          test -d "$ANDROID_HOME/cmake/3.10.2.4988404"
+          test -x "$JAVA_HOME/bin/java"
+          java -version
+          godot --version
+          godot --headless --editor --path "${{ steps.project.outputs.dir }}" --quit
+
+      - name: Export Android APK
+        shell: bash
+        env:
+          GODOT_ANDROID_KEYSTORE_DEBUG_PATH: ${{ runner.temp }}/debug.keystore
+          GODOT_ANDROID_KEYSTORE_DEBUG_USER: androiddebugkey
+          GODOT_ANDROID_KEYSTORE_DEBUG_PASSWORD: android
+        run: |
+          set -euxo pipefail
+          export ANDROID_HOME="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
+          export ANDROID_SDK_ROOT="$ANDROID_HOME"
+          export JAVA_HOME="${JAVA_HOME:?JAVA_HOME is not set}"
+          PROJECT_DIR="${{ steps.project.outputs.dir }}"
           mkdir -p "$PROJECT_DIR/build"
           godot --headless --verbose --path "$PROJECT_DIR" \
-            --export-debug "Android" "$PROJECT_DIR/build/the_world_is_lying.apk"
+            --export-debug "Android" \
+            "$PROJECT_DIR/build/the_world_is_lying.apk"
+          test -s "$PROJECT_DIR/build/the_world_is_lying.apk"
 
       - name: Upload APK artifact
         uses: actions/upload-artifact@v4
         with:
-          name: THE-WORLD-IS-LYING-APK
-          path: ${{ env.PROJECT_DIR }}/build/*.apk
+          name: THE-WORLD-IS-LYING-Android-APK
+          path: ${{ steps.project.outputs.dir }}/build/the_world_is_lying.apk
           if-no-files-found: error
